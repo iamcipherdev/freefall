@@ -203,21 +203,82 @@ def ownership_issue() -> str | None:
     )
 
 
-# Windows trust, the ACL counterpart of the POSIX check below: the owner must be
-# this user, SYSTEM, Administrators or TrustedInstaller, and no broad group
-# (Everyone, Authenticated Users, Users) may write, delete or change the ACL.
+# Windows trust, the ACL counterpart of the POSIX check below, fail-closed:
+# the current user's SID must resolve, the owner must be this user, SYSTEM,
+# Administrators or TrustedInstaller, and nobody else may hold a right that
+# mutates the file or its ACL. A broad-group list (Everyone, Authenticated
+# Users, Users) is not enough: any other principal with WRITE_OWNER or
+# WRITE_DAC can take the file over, so the check is by exclusion.
 _WINDOWS_TRUSTED_OWNERS = {"S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"}
-_WINDOWS_UNTRUSTED_WRITERS = {"S-1-1-0", "S-1-5-11", "S-1-5-32-545"}
-_WINDOWS_WRITE_MASK = 0x00000002 | 0x00000004 | 0x00000010 | 0x00000040 | 0x00000100 | 0x00010000 | 0x00040000 | 0x10000000 | 0x40000000
-# FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_EA, FILE_DELETE_CHILD,
-# FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, GENERIC_ALL, GENERIC_WRITE.
+_WINDOWS_WRITE_MASK = (
+    0x00000002 | 0x00000004 | 0x00000010 | 0x00000040 | 0x00000100  # FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_EA, FILE_DELETE_CHILD, FILE_WRITE_ATTRIBUTES
+    | 0x00010000 | 0x00040000 | 0x00080000  # DELETE, WRITE_DAC, WRITE_OWNER
+    | 0x02000000 | 0x10000000 | 0x40000000  # MAXIMUM_ALLOWED, GENERIC_ALL, GENERIC_WRITE
+)
 
 
 def windows_acl_trusted(owner_sid: str | None, allowed: Sequence[tuple[str, int]], user_sid: str | None) -> bool:
-    """The Windows trust rule, pure: a trusted owner, and no broad group with write access."""
-    if not owner_sid or (owner_sid != user_sid and owner_sid not in _WINDOWS_TRUSTED_OWNERS):
+    """The Windows trust rule, pure: a resolved user, a trusted owner, and no
+    untrusted principal with a mutation right."""
+    if not user_sid or not owner_sid:
         return False
-    return not any(sid in _WINDOWS_UNTRUSTED_WRITERS and mask & _WINDOWS_WRITE_MASK for sid, mask in allowed)
+    if owner_sid != user_sid and owner_sid not in _WINDOWS_TRUSTED_OWNERS:
+        return False
+    return not any(
+        mask & _WINDOWS_WRITE_MASK and sid != user_sid and sid not in _WINDOWS_TRUSTED_OWNERS
+        for sid, mask in allowed
+    )
+
+
+def _windows_sid_from_bytes(raw: bytes) -> str | None:
+    """A binary SID as its string form, or None when it does not fit `raw`."""
+    if len(raw) < 8:
+        return None
+    sub_count = raw[1]
+    if len(raw) < 8 + 4 * sub_count:
+        return None
+    authority = int.from_bytes(raw[2:8], "big")
+    subs = [str(int.from_bytes(raw[8 + 4 * i : 12 + 4 * i], "little")) for i in range(sub_count)]
+    return "-".join(["S", str(raw[0]), str(authority), *subs])
+
+
+def _parse_windows_dacl(buf: bytes) -> list[tuple[str, int]] | None:
+    """The (SID, mask) allow entries of a DACL, or None to refuse the file.
+
+    Pure and bounds-checked against AclSize and the buffer, so it is tested
+    on every platform with handmade ACLs. Only plain allow/deny ACEs are
+    interpreted: an object, callback, compound or any other ACE type is
+    refused rather than skipped, because an unparsed allow ACE could grant
+    exactly the mutation rights this check exists to exclude. Inherit-only
+    ACEs do not apply to the object itself and are skipped; deny ACEs only
+    narrow access and are ignored (the cautious reading).
+    """
+    if len(buf) < 8:
+        return None
+    acl_size = int.from_bytes(buf[2:4], "little")
+    ace_count = int.from_bytes(buf[4:6], "little")
+    if acl_size < 8 or acl_size > len(buf):
+        return None
+    allowed: list[tuple[str, int]] = []
+    offset = 8
+    for _ in range(ace_count):
+        if offset + 8 > acl_size:
+            return None
+        ace_type, ace_flags = buf[offset], buf[offset + 1]
+        ace_size = int.from_bytes(buf[offset + 2 : offset + 4], "little")
+        if ace_size < 8 or offset + ace_size > acl_size:
+            return None
+        if not ace_flags & 0x08:  # INHERIT_ONLY_ACE: not this object
+            if ace_type == 0:  # ACCESS_ALLOWED_ACE: header, mask, then the SID
+                mask = int.from_bytes(buf[offset + 4 : offset + 8], "little")
+                sid = _windows_sid_from_bytes(buf[offset + 8 : offset + ace_size])
+                if sid is None:
+                    return None
+                allowed.append((sid, mask))
+            elif ace_type != 1:  # ACCESS_DENIED_ACE narrows; anything else is unparsed
+                return None
+        offset += ace_size
+    return allowed
 
 
 def _windows_prototypes(advapi32: Any, kernel32: Any) -> None:
@@ -282,7 +343,6 @@ def _windows_user_sid() -> str | None:
 def _windows_safe_owner(path: Path) -> bool:
     """windows_acl_trusted() on the file's real owner and DACL (GetNamedSecurityInfoW)."""
     import ctypes
-    from ctypes import wintypes
 
     advapi32, kernel32 = ctypes.windll.advapi32, ctypes.windll.kernel32
     _windows_prototypes(advapi32, kernel32)
@@ -292,23 +352,16 @@ def _windows_safe_owner(path: Path) -> bool:
     if rc != 0 or not descriptor:
         return False
     try:
+        if not dacl:
+            return False  # a NULL DACL grants everyone full access
         owner_sid = _windows_sid_string(advapi32, owner)
-        allowed: list[tuple[str, int]] = []
-        if dacl:
-            acl = ctypes.cast(dacl, ctypes.POINTER(wintypes.WORD * 4)).contents
-            ace_count = acl[2]  # AclRevision, Sbz1, AclSize, AceCount, Sbz2 as WORDs
-            offset = 8
-            for _ in range(ace_count):
-                ace = ctypes.cast(dacl.value + offset, ctypes.POINTER(wintypes.BYTE * 8)).contents
-                ace_type, ace_size = ace[0], int.from_bytes(bytes(ace[2:4]), "little")
-                if ace_size < 8:
-                    return False
-                if ace_type == 0:  # ACCESS_ALLOWED_ACE: header, mask, then the SID
-                    mask = int.from_bytes(bytes(ace[4:8]), "little")
-                    sid = _windows_sid_string(advapi32, ctypes.c_void_p(dacl.value + offset + 8))
-                    if sid:
-                        allowed.append((sid, mask))
-                offset += ace_size
+        header = ctypes.string_at(dacl, 8)
+        acl_size = int.from_bytes(header[2:4], "little")
+        if acl_size < 8:
+            return False
+        allowed = _parse_windows_dacl(ctypes.string_at(dacl, acl_size))
+        if allowed is None:
+            return False
         return windows_acl_trusted(owner_sid, allowed, _windows_user_sid())
     except Exception:
         return False

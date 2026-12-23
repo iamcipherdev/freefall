@@ -901,6 +901,52 @@ def test_windows_acl_trust_rule():
     assert not chatgpt.windows_acl_trusted(user, [("S-1-5-11", write)], user)  # Authenticated Users
     assert not chatgpt.windows_acl_trusted(user, [("S-1-5-32-545", 0x10000000)], user)  # Users, GENERIC_ALL
     assert not chatgpt.windows_acl_trusted(None, [], user)
+    # Fail-closed beyond the broad groups: an unresolved user, WRITE_OWNER in
+    # any other principal's hands, and MAXIMUM_ALLOWED all refuse.
+    assert not chatgpt.windows_acl_trusted("S-1-5-18", [], None)  # user SID did not resolve
+    assert not chatgpt.windows_acl_trusted(user, [("S-1-5-21-2000", 0x00080000)], user)  # WRITE_OWNER
+    assert not chatgpt.windows_acl_trusted(user, [("S-1-5-21-2000", 0x00040000)], user)  # WRITE_DAC
+    assert not chatgpt.windows_acl_trusted(user, [("S-1-5-21-2000", 0x02000000)], user)  # MAXIMUM_ALLOWED
+    assert chatgpt.windows_acl_trusted(user, [(user, 0x00080000), ("S-1-5-18", 0x10000000)], user)
+    assert chatgpt.windows_acl_trusted(user, [("S-1-5-21-2000", read)], user)  # a stranger may read
+
+
+def _sid_bytes(*subs: int) -> bytes:
+    return bytes([1, len(subs)]) + (5).to_bytes(6, "big") + b"".join(s.to_bytes(4, "little") for s in subs)
+
+
+def _ace(ace_type: int, mask: int, sid: bytes, flags: int = 0) -> bytes:
+    body = mask.to_bytes(4, "little") + sid
+    return bytes([ace_type, flags]) + (4 + len(body)).to_bytes(2, "little") + body
+
+
+def _dacl(*aces: bytes, acl_size: int | None = None, ace_count: int | None = None) -> bytes:
+    body = b"".join(aces)
+    size = 8 + len(body) if acl_size is None else acl_size
+    count = len(aces) if ace_count is None else ace_count
+    return bytes([2, 0]) + size.to_bytes(2, "little") + count.to_bytes(2, "little") + b"\0\0" + body
+
+
+def test_windows_dacl_parser_is_fail_closed():
+    """Handmade DACLs: only plain allow/deny ACEs parse, bounds are checked."""
+    everyone = _sid_bytes(1, 0)  # S-1-5-1-0 shaped; the parser only reads the shape
+    write = 0x00000002
+    assert chatgpt._parse_windows_dacl(_dacl(_ace(0, write, everyone))) == [("S-1-5-1-0", write)]
+    assert chatgpt._parse_windows_dacl(_dacl()) == []  # an empty DACL grants nobody anything
+    assert chatgpt._parse_windows_dacl(_dacl(_ace(1, write, everyone))) == []  # deny only narrows
+    assert chatgpt._parse_windows_dacl(_dacl(_ace(0, write, everyone, flags=0x08))) == []  # inherit-only
+    # Object, callback and compound allow ACEs are refused, not skipped.
+    for ace_type in (5, 9, 4, 0x11):
+        assert chatgpt._parse_windows_dacl(_dacl(_ace(ace_type, write, everyone))) is None
+    # Traversal is bounds-checked against AclSize and the buffer.
+    good = _ace(0, write, everyone)
+    assert chatgpt._parse_windows_dacl(_dacl(good, acl_size=8 + len(good) + 4)) is None  # past the buffer
+    assert chatgpt._parse_windows_dacl(_dacl(good, acl_size=12)) is None  # ACE crosses AclSize
+    assert chatgpt._parse_windows_dacl(_dacl(good, ace_count=2)) is None  # a second ACE is not there
+    assert chatgpt._parse_windows_dacl(b"\x02\0\x08\0") is None  # truncated header
+    truncated_sid = _ace(0, write, everyone)[:-2]
+    header = _dacl(truncated_sid)
+    assert chatgpt._parse_windows_dacl(header) is None  # SID does not fit its ACE
 
 
 def test_windows_cmd_launcher_runs_through_cmd_exe(monkeypatch):
